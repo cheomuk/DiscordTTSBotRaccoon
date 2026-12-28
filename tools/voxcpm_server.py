@@ -1,6 +1,6 @@
 """VoxCPM2 음성 합성 서버. 이 PC 에서만 접속할 수 있다(127.0.0.1:9881).
 
-사용: engine/voxcpm/.venv/Scripts/python tools/voxcpm_server.py [--steps 10]
+사용: engine/voxcpm/.venv/Scripts/python tools/voxcpm_server.py [--steps 8]
 """
 import argparse
 import asyncio
@@ -16,10 +16,13 @@ import tempfile
 import threading
 import unicodedata
 import wave
-from collections import OrderedDict
+from array import array
+from collections import OrderedDict, deque
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
+from dataclasses import dataclass
+from operator import mul
 from pathlib import Path
 
 from aiohttp import web
@@ -30,10 +33,27 @@ HOST, PORT = "127.0.0.1", 9881
 MODEL_DIR = ROOT / "engine" / "voxcpm" / "model"
 SAMPLE_RATE = 48000
 SECONDS_PER_STEP = 7680 / SAMPLE_RATE  # 생성 한 단계의 소리 길이
-CACHE_SIZE = 4
+CACHE_SIZE = 32  # 분위기 3개 × 목소리 여러 개. 항목 하나는 15초 녹음이라도 CPU 메모리 1MB 가 안 된다
 SHORT_LENGTH = 5  # 글자·숫자가 이 이하인 짧은 말은 녹음의 대사까지 함께 준다
 
 MAX_TEXT_LENGTH = 500  # 봇은 200자로 자른다
+
+# 분위기가 있는 요청: 고정 씨앗값과 쉼 제한을 쓴다. 값은 분위기별 쉼 길이 배율.
+MOODS = {"bright": 0.8, "normal": 1.0, "low": 1.4}
+MOOD_SEED = 8
+
+# 쉼 제한. 길이는 10ms 프레임 수다.
+FRAME_BYTES = SAMPLE_RATE // 100 * 2
+SECONDS_PER_LETTER = 0.18  # 시험 음성에서 쉼을 뺀 말 빠르기의 중앙값
+END_PAUSE, ASK_PAUSE, MID_PAUSE = 43, 47, 26  # 문장 끝, 물음, 문장 중간
+QUIET_RATIO = 10 ** (-30 / 20)  # 지금까지의 최대 세기 대비. 이보다 작으면 조용하다
+QUIET_FLOOR = 100  # 첫 소리 전의 잡음을 말로 보지 않는 최소 세기(s16 RMS)
+BREATH_RATIO = 10 ** (-15 / 20)  # 쉼 사이의 짧은 소리가 이보다 작으면 숨소리로 본다
+BREATH_FRAMES = 25
+PEAK_FRAMES = 3  # 이만큼 이어진 소리만 최대 세기로 친다. 딱 소리 하나에 작은 말이 지워지지 않게 한다
+PAUSE_FRAMES = 12  # 이보다 짧은 끊김(ㅋ, ㅌ 따위의 막힘)은 쉼으로 치지 않는다
+TAIL_FRAMES = 10  # 말이 다시 시작되기 전에 남기는 길이. 작게 시작하는 첫소리를 지킨다
+DECAY_FRAMES = 5  # 소리 바로 뒤에 반드시 남기는 여운
 
 # 전화번호: 0 으로 시작해 합쳐 9~11자리이거나, 실제 쓰는 앞자리의 대표번호.
 # 대표번호 뒤에 단위가 오면 범위로 본다. 띄어 쓴 단위는 "만나서" 같은 말과 갈리게 뒤에 한글이 없을 때만 본다.
@@ -60,7 +80,15 @@ _DIGITS = "공일이삼사오육칠팔구"
 
 log = logging.getLogger("voxcpm")
 
-Synthesize = Callable[[str, Path, str | None], Generator[bytes, None, None]]
+@dataclass(frozen=True)
+class SynthRequest:
+    text: str
+    ref_audio: Path
+    ref_text: str | None = None
+    mood: str | None = None
+
+
+Synthesize = Callable[[SynthRequest], Generator[bytes, None, None]]
 
 
 def clean_text(text: str) -> str:
@@ -125,10 +153,146 @@ def count_letters(text: str) -> int:
     return sum(char.isalnum() for char in text)
 
 
-def max_steps(text: str) -> int:
-    """길이 상한(1.5초 + 글자당 0.35초)을 생성 단계 수로 바꾼다. 숫자는 읽으면 길어져 두 번 센다."""
+MAX_EXTRA_PAUSES = 8  # 부호만 가득한 글에서 상한이 끝없이 늘지 않게 한다
+
+
+def max_steps(text: str, mood: str | None = None) -> int:
+    """길이 상한(1.5초 + 글자당 0.35초)을 생성 단계 수로 바꾼다. 숫자는 읽으면 길어져 두 번 센다.
+
+    mood 가 있으면 대사를 이어 말하며 부호마다 길게 쉬므로 글 중간의 쉼 하나에 1초를 더한다.
+    """
     length = count_letters(text) + sum(char.isdigit() for char in text)
-    return math.ceil((1.5 + 0.35 * length) / SECONDS_PER_STEP)
+    pauses = min(len(_pause_marks(text)), MAX_EXTRA_PAUSES) if mood else 0
+    return math.ceil((1.5 + 0.35 * length + pauses) / SECONDS_PER_STEP)
+
+
+def with_mood_seed(torch, chunks: Generator[bytes, None, None]) -> Generator[bytes, None, None]:
+    """고정 씨앗값으로 생성한다. 끝나거나 중간에 닫히면 CPU 와 CUDA 의 난수 상태를 되돌린다."""
+    with torch.random.fork_rng():
+        torch.manual_seed(MOOD_SEED)
+        yield from chunks
+
+
+_DECIMAL_POINT = re.compile(r"(?<=\d)[.,](?=\d)")  # "3.5" 의 점에서는 쉬지 않는다
+
+
+def _pause_marks(text: str) -> list[tuple[int, int]]:
+    """(앞에 있는 글자 수, 쉼 길이) 목록. 글 끝의 부호는 뺀다."""
+    marks: dict[int, int] = {}
+    letters = 0
+    for char in _DECIMAL_POINT.sub("", text):
+        if char.isalnum():
+            letters += 1
+            continue
+        pause = ASK_PAUSE if char == "?" else END_PAUSE if char in ".!…~" else MID_PAUSE if char == "," else 0
+        if pause and letters:
+            marks[letters] = max(pause, marks.get(letters, 0))
+    marks.pop(letters, None)
+    return list(marks.items())
+
+
+class PauseLimiter:
+    """48kHz s16le 모노 조각을 받아 긴 쉼의 가운데를 버린다. 줄이기만 하고 늘리지 않는다.
+
+    쉼의 앞부분은 바로 내보내고, 넘치면 마지막 TAIL_FRAMES 만 붙잡아 두었다가 말이 다시 시작될 때 잇는다.
+    """
+
+    def __init__(self, text: str, mood: str):
+        self._scale = MOODS[mood]
+        self._marks = _pause_marks(text)
+        self._next_mark = 0  # 지나간 부호로는 되돌아가지 않는다
+        self._pending = bytearray()  # 한 프레임이 안 되는 나머지
+        self._tail: deque[bytes] = deque()
+        self._dropped: bytes | None = None  # 버린 첫 프레임. 꼬리와 겹쳐 잇는다
+        self._peak = 0.0
+        self._levels: deque[float] = deque(maxlen=PEAK_FRAMES)
+        self._speech = 0  # 쉼을 뺀 말소리 길이
+        self._quiet = 0  # 지금 쉼의 조용한 길이. 숨소리가 끼어도 이어서 센다
+        self._since_sound = self._burst = self._head = 0
+        self._matched: int | None = None  # 지금 쉼에 짝지은 부호
+
+    def feed(self, chunk: bytes) -> bytes:
+        self._pending += chunk
+        out = bytearray()
+        end = len(self._pending) - len(self._pending) % FRAME_BYTES
+        for start in range(0, end, FRAME_BYTES):
+            self._frame(bytes(self._pending[start : start + FRAME_BYTES]), out)
+        del self._pending[:end]
+        return bytes(out)
+
+    def flush(self) -> bytes:
+        out = bytearray()
+        self._release(out)
+        out += self._pending
+        self._pending.clear()
+        return bytes(out)
+
+    def _frame(self, frame: bytes, out: bytearray) -> None:
+        samples = array("h", frame)  # 윈도우와 x86 은 리틀 엔디언이다
+        level = math.sqrt(sum(map(mul, samples, samples)) / len(samples))
+        self._levels.append(level)
+        if len(self._levels) == PEAK_FRAMES:
+            self._peak = max(self._peak, min(self._levels))
+        if level >= max(QUIET_FLOOR, self._peak * QUIET_RATIO):
+            self._sound(level)
+        elif self._peak >= QUIET_FLOOR:
+            self._silence(frame, out)
+            return
+        self._release(out)
+        out += frame
+
+    def _sound(self, level: float) -> None:
+        self._since_sound = 0
+        self._burst += 1
+        if self._quiet < PAUSE_FRAMES:
+            self._speech += self._quiet + 1
+        elif self._burst >= BREATH_FRAMES or level >= self._peak * BREATH_RATIO:
+            self._speech += self._burst
+        else:
+            return  # 숨소리일 수 있다. 내보내되 쉼은 이어서 센다
+        self._quiet = 0
+
+    def _silence(self, frame: bytes, out: bytearray) -> None:
+        self._burst = 0
+        self._quiet += 1
+        self._since_sound += 1
+        if self._quiet == 1:
+            self._head = round(self._choose_pause() * self._scale) - TAIL_FRAMES
+        if self._quiet == PAUSE_FRAMES and self._matched is not None:
+            self._next_mark = self._matched + 1
+        if self._quiet <= self._head or self._since_sound <= DECAY_FRAMES:
+            out += frame
+            return
+        self._tail.append(frame)
+        if len(self._tail) > TAIL_FRAMES:
+            removed = self._tail.popleft()
+            self._dropped = self._dropped or removed
+
+    def _choose_pause(self) -> int:
+        """말한 시간으로 글의 어디쯤인지 어림해 가까운 부호의 길이를 고른다. 없으면 덜 자르는 문장 끝 기준."""
+        position = self._speech / 100 / SECONDS_PER_LETTER
+        nearest = min(
+            range(self._next_mark, len(self._marks)),
+            key=lambda index: abs(self._marks[index][0] - position),
+            default=None,
+        )
+        if nearest is None or abs(self._marks[nearest][0] - position) > max(3, position * 0.25):
+            self._matched = None
+            return END_PAUSE
+        self._matched = nearest
+        return self._marks[nearest][1]
+
+    def _release(self, out: bytearray) -> None:
+        """붙잡아 둔 꼬리를 내보낸다. 중간을 버렸으면 10ms 동안 겹쳐 부드럽게 잇는다."""
+        if self._dropped is not None:
+            before, after = array("h", self._dropped), array("h", self._tail[0])
+            count = len(after)
+            self._tail[0] = array(
+                "h", (round(a + (b - a) * i / (count - 1)) for i, (a, b) in enumerate(zip(before, after)))
+            ).tobytes()
+            self._dropped = None
+        out += b"".join(self._tail)
+        self._tail.clear()
 
 
 def cached_prompts(build: Callable[..., dict]) -> Callable[[Path, str | None], dict]:
@@ -222,8 +386,11 @@ def load_model(model_dir: Path, steps: int) -> Synthesize:
 
     prompts = cached_prompts(model.build_prompt_cache)
 
-    def synthesize(text: str, ref_audio: Path, ref_text: str | None = None) -> Generator[bytes, None, None]:
-        yield from generate(text, prompts(ref_audio, ref_text), max_steps(text))
+    def synthesize(request: SynthRequest) -> Generator[bytes, None, None]:
+        prompt_cache = prompts(request.ref_audio, request.ref_text)
+        chunks = generate(request.text, prompt_cache, max_steps(request.text, request.mood))
+        # 씨앗값은 녹음 읽기를 마친 뒤에 넣어야 기억해 둔 때와 결과가 같다
+        yield from with_mood_seed(torch, chunks) if request.mood else chunks
 
     # 참조 녹음을 읽는 경로는 처음 한 번이 오래 걸리므로(실측 18초) 임시 녹음으로 두 방식을 미리 돌려 둔다
     with tempfile.TemporaryDirectory() as folder:
@@ -232,7 +399,7 @@ def load_model(model_dir: Path, steps: int) -> Synthesize:
             wav.setparams((1, 2, 44100, 0, "NONE", ""))
             wav.writeframes(bytes(44100 * 2 * 3))
         for ref_text in (None, "준비용 대사입니다."):
-            for _ in synthesize("준비 운동 중입니다.", silence, ref_text):
+            for _ in synthesize(SynthRequest("준비 운동 중입니다.", silence, ref_text)):
                 pass
     return synthesize
 
@@ -250,20 +417,25 @@ def _disconnected(request: web.Request) -> bool:
 def make_app(synthesize: Synthesize, worker: ThreadPoolExecutor, voices_dir: Path = VOICES) -> web.Application:
     """worker 는 스레드가 하나여야 한다. 합성이 한 번에 하나씩, 같은 스레드에서 돈다."""
 
-    def produce(text: str, ref_audio: Path, ref_text: str | None, emit: Callable, cancelled: threading.Event) -> None:
+    def produce(job: SynthRequest, emit: Callable, cancelled: threading.Event) -> None:
         """생성기를 만들고, 돌리고, 닫는 일을 모두 작업 스레드에서 한다."""
         try:
             if cancelled.is_set():
                 return
-            chunks = synthesize(text, ref_audio, ref_text)
+            limiter = PauseLimiter(job.text, job.mood) if job.mood else None
+            chunks = synthesize(job)
             try:
                 for chunk in chunks:
                     if cancelled.is_set():
                         return
+                    if limiter:
+                        chunk = limiter.feed(chunk)
                     if chunk:
                         emit(chunk)
             finally:
                 chunks.close()
+            if limiter and (rest := limiter.flush()):
+                emit(rest)
             emit(None)
         except Exception:
             log.exception("합성에 실패했습니다")
@@ -288,6 +460,9 @@ def make_app(synthesize: Synthesize, worker: ThreadPoolExecutor, voices_dir: Pat
             return _error(400, "text 와 ref_audio 를 문자열로 보내야 합니다.")
         if not isinstance(body.get("ref_text", ""), str):
             return _error(400, "ref_text 는 문자열이어야 합니다.")
+        mood = body.get("mood")
+        if "mood" in body and not (isinstance(mood, str) and mood in MOODS):
+            return _error(400, f"mood 는 {', '.join(MOODS)} 중 하나여야 합니다.")
         if max(len(body["text"]), len(body.get("ref_text", ""))) > MAX_TEXT_LENGTH:
             return _error(400, f"text 와 ref_text 는 {MAX_TEXT_LENGTH}자까지 보낼 수 있습니다.")
         text = read_numbers(clean_text(body["text"]))
@@ -299,7 +474,9 @@ def make_app(synthesize: Synthesize, worker: ThreadPoolExecutor, voices_dir: Pat
             return _error(400, str(error))
 
         # 대사의 괄호도 말투 지시가 되지 않게 지운다
-        ref_text = clean_text(body.get("ref_text", "")) if count_letters(text) <= SHORT_LENGTH else ""
+        ref_text = clean_text(body.get("ref_text", "")) if mood or count_letters(text) <= SHORT_LENGTH else ""
+        if mood and not ref_text:
+            return _error(400, "mood 를 쓰려면 ref_text 에 참조 녹음의 대사를 보내야 합니다.")
 
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue = asyncio.Queue()
@@ -321,7 +498,7 @@ def make_app(synthesize: Synthesize, worker: ThreadPoolExecutor, voices_dir: Pat
         response = web.StreamResponse(headers={"X-Sample-Rate": str(SAMPLE_RATE)})
         response.content_type = "application/octet-stream"
         try:
-            worker.submit(produce, text, ref_audio, ref_text or None, emit, cancelled)
+            worker.submit(produce, SynthRequest(text, ref_audio, ref_text or None, mood), emit, cancelled)
             item = await next_item()
             if not isinstance(item, bytes):
                 return _error(500, "음성 합성에 실패했습니다. 서버 로그를 확인하세요.")
@@ -365,8 +542,8 @@ def raise_priority() -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="VoxCPM2 음성 합성 서버")
     parser.add_argument(
-        "--steps", type=int, default=10, choices=range(4, 31), metavar="4~30",
-        help="계산 단계 수. 낮추면 빨라지고 음질이 거칠어진다 (기본 10)",
+        "--steps", type=int, default=8, choices=range(4, 31), metavar="4~30",
+        help="계산 단계 수. 낮추면 빨라지고 음질이 거칠어진다 (기본 8)",
     )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")

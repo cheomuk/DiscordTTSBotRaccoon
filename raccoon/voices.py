@@ -4,7 +4,8 @@ import json
 import logging
 import math
 import re
-from dataclasses import dataclass
+import unicodedata
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 log = logging.getLogger(__name__)
@@ -12,6 +13,16 @@ log = logging.getLogger(__name__)
 VOICE_ID = re.compile(r"[a-z0-9_-]{1,100}")
 CONSENT_TYPES = ("self", "granted", "licensed")
 ENGINES = ("voxcpm", "gpt-sovits")
+MOODS = ("bright", "normal", "low")
+MAX_REF_TEXT = 500  # tools/voxcpm_server.py 의 MAX_TEXT_LENGTH 와 같다
+
+
+@dataclass(frozen=True)
+class Recording:
+    """분위기 하나의 참조 녹음."""
+
+    ref_audio: str  # 절대 경로
+    ref_text: str
 
 
 @dataclass(frozen=True)
@@ -26,6 +37,17 @@ class Voice:
     gpt_weights: str | None = None  # None 이면 기본 모델
     sovits_weights: str | None = None
     engine: str = "voxcpm"
+    moods: dict[str, Recording] = field(default_factory=dict, hash=False)
+    mood: str | None = None  # with_mood 로 고른 분위기
+
+
+def with_mood(voice: Voice, mood: str) -> Voice:
+    """그 분위기의 녹음을 쓰는 목소리를 돌려준다. 없으면 normal, 그것도 없으면 그대로."""
+    name = mood if mood in voice.moods else "normal"
+    recording = voice.moods.get(name)
+    if recording is None:
+        return voice
+    return replace(voice, ref_audio=recording.ref_audio, ref_text=recording.ref_text, mood=name)
 
 
 def load_voices(voices_dir: Path) -> dict[str, Voice]:
@@ -69,6 +91,8 @@ def _load_voice(folder: Path) -> Voice:
     ref_text = data.get("ref_text", "")
     if engine == "gpt-sovits":
         ref_text = _text(data, "ref_text")
+        if data.get("moods") is not None:
+            raise ValueError("gpt-sovits 에서는 moods 를 쓸 수 없습니다")
     else:
         unused = [key for key in ("gpt_weights", "sovits_weights") if data.get(key) is not None]
         if speed != 1.0:
@@ -89,7 +113,35 @@ def _load_voice(folder: Path) -> Voice:
         gpt_weights=None if data.get("gpt_weights") is None else _file(folder, data, "gpt_weights"),
         sovits_weights=None if data.get("sovits_weights") is None else _file(folder, data, "sovits_weights"),
         engine=engine,
+        moods=_moods(folder, data.get("moods")),
     )
+
+
+def _moods(folder: Path, moods: object) -> dict[str, Recording]:
+    if moods is None:
+        return {}
+    if not isinstance(moods, dict):
+        raise ValueError("moods 는 객체여야 합니다")
+    recordings = {}
+    for name, entry in moods.items():
+        if name not in MOODS or not isinstance(entry, dict):
+            raise ValueError(f"moods 에는 {', '.join(MOODS)} 만 객체로 적을 수 있습니다: {name}")
+        try:
+            recordings[name] = Recording(_file(folder, entry, "ref_audio"), _mood_text(entry))
+        except ValueError as error:
+            raise ValueError(f"moods.{name}: {error}") from error
+    return recordings
+
+
+def _mood_text(entry: dict) -> str:
+    """서버가 거절할 대사는 미리 막는다. 서버는 괄호와 꺾쇠를 지운 뒤 읽을 글자를 찾는다."""
+    text = _text(entry, "ref_text")
+    if len(text) > MAX_REF_TEXT:
+        raise ValueError(f"ref_text 는 {MAX_REF_TEXT}자까지 쓸 수 있습니다")
+    # 괄호 자체는 글자가 아니므로, 남는 글자가 있는지만 보면 된다
+    if not any(char.isalnum() for char in text):
+        raise ValueError("ref_text 에 읽을 글자가 없습니다")
+    return text
 
 
 def _text(data: dict, key: str) -> str:

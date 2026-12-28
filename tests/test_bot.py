@@ -9,10 +9,10 @@ from types import SimpleNamespace as NS
 import discord
 import pytest
 
-from raccoon.bot import RaccoonBot, Session, error_notice, is_alone, should_read
+from raccoon.bot import RaccoonBot, Session, error_notice, is_alone, read_text, should_read
 from raccoon.config import ROOT, Config, ConfigError, load_config
 from raccoon.engine import EngineUnavailable
-from raccoon.voices import Voice
+from raccoon.voices import Recording, Voice
 
 
 def message(**changes):
@@ -186,3 +186,71 @@ def test_missing_token_exits_with_message():
     )
     assert result.returncode == 1
     assert "DISCORD_TOKEN 이 없습니다" in result.stderr
+
+
+@pytest.mark.asyncio
+async def test_mood_reaches_the_engine_from_messages_and_say(tmp_path, monkeypatch):
+    spoken = []
+
+    async def synthesize(text, voice):
+        spoken.append((text, voice.ref_audio, voice.mood))
+        raise EngineUnavailable("꺼짐", "VoxCPM2")
+
+    async def send_notice(content):
+        pass
+
+    moods = {name: Recording(f"{name}.wav", f"{name} 대사") for name in ("bright", "normal", "low")}
+    voices = {"v": Voice("v", "브이", "", "ko", "top.wav", "대사", moods=moods)}
+    bot = RaccoonBot(Config(token="x", settings_path=tmp_path / "s.json"), voices)
+    monkeypatch.setattr(bot.voxcpm, "synthesize", synthesize)
+    monkeypatch.setattr(bot, "get_partial_messageable", lambda channel_id: NS(send=send_notice))
+    guild = NS(id=7, voice_client=None, me=NS(), get_member=lambda i: None, get_role=lambda i: None,
+               get_channel_or_thread=lambda i: None)
+    channel = FakeChannel(guild)
+    user = NS(id=2, bot=False, voice=NS(channel=channel))
+    replies = Replies()
+    interaction = NS(guild=guild, guild_id=7, channel_id=10, user=user, response=replies, followup=replies)
+
+    async def run(name, *args):
+        await bot.tree.get_command(name).callback(interaction, *args)
+        return replies.sent[-1]
+
+    async def write(content):
+        await bot.on_message(NS(
+            guild=guild, author=user, webhook_id=None, type=discord.MessageType.default,
+            channel=NS(id=10), content=content, mentions=[],
+        ))
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+    await run("join")
+    await write("😢")  # 읽을 글자는 없지만 분위기는 남는다
+    await write("그래")
+    await write("쾌활: 좋아")
+    await run("say", "또 봐")  # 바로 앞 분위기를 이어 간다
+    await run("say", "안 좋음: 가자")
+    assert "읽을 수 있는 글자가 없어요" in await run("say", "보통:")
+    for _ in range(50):
+        await asyncio.sleep(0)
+    assert spoken == [
+        ("그래", "low.wav", "low"),
+        ("좋아", "bright.wav", "bright"),
+        ("또 봐", "bright.wav", "bright"),
+        ("가자", "low.wav", "low"),
+    ]
+    # 세션이 끝나면 기억도 지워진다
+    await write("ㅠㅠ 힝")
+    await run("leave")
+    await run("join")
+    await write("안녕")
+    assert spoken[-1] == ("안녕", "normal.wav", "normal")
+    await bot.close()
+
+
+@pytest.mark.parametrize(("mood", "content", "expected"), [
+    ("low", "망했어 ㅠㅠ 어떡해", "망했어, 어떡해"),
+    ("bright", "ㅋㅋㅋ", "크크크"),  # 빼면 읽을 것이 없으면 그대로 읽는다
+    (None, "망했어 ㅠㅠ 어떡해", "망했어 흑흑 어떡해"),
+])
+def test_laughs_are_muted_only_for_mood_voices(mood, content, expected):
+    assert read_text(content, {}, Voice("v", "v", "", "ko", "ref", "대사", mood=mood)) == expected

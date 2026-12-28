@@ -6,7 +6,9 @@ import subprocess
 import sys
 import threading
 import time
+from array import array
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -24,15 +26,18 @@ class FakeSynth:
     def __init__(self):
         self.calls = []
         self.ref_texts = []
+        self.moods = []
+        self.chunk = CHUNK
         self.count = 3
         self.delay = 0.0
         self.fail_at = None  # 이 순번의 청크에서 실패
         self.active = self.peak = self.produced = 0
         self.closed = []  # 생성기가 닫힌 스레드 이름
 
-    def __call__(self, text, ref_audio, ref_text):
-        self.calls.append((text, ref_audio))
-        self.ref_texts.append(ref_text)
+    def __call__(self, request):
+        self.calls.append((request.text, request.ref_audio))
+        self.ref_texts.append(request.ref_text)
+        self.moods.append(request.mood)
         self.active += 1
         self.peak = max(self.peak, self.active)
         try:
@@ -41,7 +46,7 @@ class FakeSynth:
                 if index == self.fail_at:
                     raise RuntimeError("합성 실패")
                 self.produced += 1
-                yield CHUNK
+                yield self.chunk
         finally:
             self.active -= 1
             self.closed.append(threading.current_thread().name)
@@ -310,7 +315,7 @@ async def test_failed_generators_are_closed_on_the_worker_thread(tmp_path, monke
         finally:
             closed.append(threading.current_thread().name)
 
-    def synth(text, ref_audio, ref_text):
+    def synth(request):
         chunks = inner()
         yield next(chunks)
         raise RuntimeError("합성 실패")
@@ -463,3 +468,225 @@ def test_still_leaves_these(text):
 ])
 def test_reads_comma_numbers(text, expected):
     assert voxcpm_server.read_numbers(text) == expected
+
+
+def tone(ms, amp=10000):
+    """세기가 amp 인 ms 길이의 소리(48kHz s16le). amp 0 은 무음."""
+    return array("h", [amp, -amp] * (ms * 24)).tobytes()
+
+
+def limit(audio, text="가나다. 라마바", mood="normal", size=15360):
+    limiter = voxcpm_server.PauseLimiter(text, mood)
+    out = [limiter.feed(audio[start : start + size]) for start in range(0, len(audio), size)]
+    return b"".join(out) + limiter.flush()
+
+
+def milliseconds(audio):
+    return len(audio) / 96
+
+
+WORD = tone(540)  # 세 글자를 말하는 길이
+
+
+@pytest.mark.parametrize("text, mood, kept", [
+    ("가나다. 라마바", "normal", 430),
+    ("가나다! 라마바", "normal", 430),
+    ("가나다? 라마바", "normal", 470),
+    ("가나다?! 라마바", "normal", 470),
+    ("가나다, 라마바", "normal", 260),
+    ("가나다~ 라마바", "normal", 430),
+    ("가나다 라마바", "normal", 430),  # 부호가 없으면 덜 자른다
+    ("가나다라마바사아자차카타파하, 끝", "normal", 430),  # 먼 부호는 쓰지 않는다
+    ("가나다. 라마바", "bright", 340),
+    ("가나다. 라마바", "low", 600),
+])
+def test_long_pause_is_shortened(text, mood, kept):
+    out = limit(WORD + tone(1500, 0) + WORD, text, mood)
+    assert out == WORD + tone(kept, 0) + WORD
+
+
+@pytest.mark.parametrize("audio", [
+    WORD + tone(200, 0) + WORD,  # 허용 길이보다 짧은 쉼은 늘리지 않는다
+    tone(2000, 0) + WORD,  # 첫 소리 전
+    tone(2000, 20) + WORD,  # 첫 소리 전의 잡음
+    WORD + tone(400, 0) + WORD + tone(5, 300),
+])
+def test_audio_without_long_pause_is_unchanged(audio):
+    assert limit(audio) == audio
+
+
+@pytest.mark.parametrize("size", [2, 962, 1000, 15360, 10**7])
+def test_chunk_boundaries_do_not_matter(size):
+    audio = WORD + tone(1300, 0) + tone(100, 800) + tone(700, 20) + WORD + tone(3, 500)
+    assert limit(audio, size=size) == limit(audio, size=10**7)
+
+
+def test_only_long_pause_holds_back_little_audio():
+    limiter = voxcpm_server.PauseLimiter("가나다. 라마바", "normal")
+    out = limiter.feed(WORD)
+    assert out == WORD  # 첫 소리를 늦추지 않는다
+    out += limiter.feed(tone(2000, 0))
+    assert milliseconds(out) == 540 + 330  # 꼬리 100ms 만 붙잡아 둔다
+
+
+def test_soft_onset_before_speech_is_kept():
+    onset = tone(80, 200)  # -30dB 아래에서 시작하는 첫소리
+    out = limit(WORD + tone(1000, 0) + onset + WORD)
+    assert out.endswith(onset + WORD)
+    assert milliseconds(out) == 540 + 430 + 540
+
+
+def test_joint_is_smoothed():
+    out = array("h", limit(WORD + tone(1000, 200) + tone(1000, 0) + WORD))
+    joint = out[(540 + 330) * 48 : (540 + 340) * 48]
+    assert abs(joint[0]) == 200 and abs(joint[-1]) == 0 and 0 < abs(joint[240]) < 200
+
+
+def test_breath_is_kept_and_does_not_split_the_pause():
+    breath = tone(100, 800)
+    out = limit(WORD + tone(500, 0) + breath + tone(500, 0) + WORD, "가나다, 라마바")
+    # 앞 쉼 260ms 를 다 썼으므로 숨 뒤에는 여운 50ms 와 꼬리 100ms 만 남는다
+    assert out == WORD + tone(260, 0) + breath + tone(150, 0) + WORD
+
+
+@pytest.mark.parametrize("sound", [tone(150), tone(300, 800)])
+def test_word_between_pauses_is_not_a_breath(sound):
+    out = limit(WORD + tone(800, 0) + sound + tone(800, 0) + WORD, "가나다 라 마바사")
+    assert out == WORD + tone(430, 0) + sound + tone(430, 0) + WORD
+
+
+def test_brief_closures_do_not_use_up_punctuation():
+    syllables = (tone(100) + tone(80, 0)) * 3
+    out = limit(syllables + tone(1500, 0) + WORD, "가나다, 라마바")
+    assert out == syllables + tone(260 - 80, 0) + WORD  # 마지막 막힘 80ms 도 같은 쉼이다
+
+
+def test_passed_punctuation_is_not_reused():
+    out = limit(WORD + tone(800, 0) + tone(300) + tone(800, 0) + WORD, "가나다, 라마바사아자")
+    assert out == WORD + tone(260, 0) + tone(300) + tone(430, 0) + WORD
+
+
+def test_trailing_silence_is_not_lengthened():
+    assert limit(WORD + tone(2000, 0)) == WORD + tone(430, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mood", ["happy", "", "Bright", None, 1, ["bright"]])
+async def test_rejects_unknown_mood(server, mood):
+    async with server(json={"text": "네", "ref_audio": str(server.ref), "ref_text": "대사", "mood": mood}) as response:
+        assert response.status == 400
+        assert "mood" in (await response.json())["error"]
+    assert server.synth.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra", [{}, {"ref_text": ""}, {"ref_text": "()"}])
+async def test_mood_requires_ref_text(server, extra):
+    async with server(json={"text": "네", "ref_audio": str(server.ref), "mood": "low", **extra}) as response:
+        assert response.status == 400
+        assert "ref_text" in (await response.json())["error"]
+    assert server.synth.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mood", ["bright", "normal", "low"])
+async def test_mood_always_uses_ref_text(server, mood):
+    body = {"text": "가나다라마바사", "ref_audio": str(server.ref), "ref_text": "(웃으며) 대사", "mood": mood}
+    async with server(json=body) as response:
+        assert response.status == 200
+        await response.read()
+    assert server.synth.ref_texts == ["웃으며 대사"]
+    assert server.synth.moods == [mood]
+
+
+@pytest.mark.asyncio
+async def test_only_mood_requests_shorten_pauses(server):
+    server.synth.chunk = WORD + tone(1500, 0) + WORD
+    server.synth.count = 1
+    body = {"text": "가나다. 라마바", "ref_audio": str(server.ref), "ref_text": "대사"}
+    async with server(json=body) as response:
+        assert await response.read() == server.synth.chunk
+    async with server(json={**body, "mood": "normal"}) as response:
+        assert await response.read() == WORD + tone(430, 0) + WORD
+    assert server.synth.moods == [None, "normal"]
+
+
+@pytest.mark.parametrize("before", [b"", tone(1000, 0)])
+@pytest.mark.parametrize("gap", [0, 1500])
+def test_click_does_not_silence_quiet_speech(before, gap):
+    audio = before + tone(10, 32000) + tone(gap, 0) + tone(2000, 800)
+    assert limit(audio) == audio
+
+
+def test_click_inside_speech_does_not_raise_the_peak():
+    audio = tone(540, 800) + tone(10, 32000) + tone(2000, 800)
+    assert limit(audio) == audio
+
+
+@pytest.mark.parametrize("text, plain, with_mood", [
+    ("네", 12, 12),
+    ("네?", 12, 12),  # 글 끝의 부호는 세지 않는다
+    ("가, 나!", 14, 20),
+    ("가?! 나", 14, 20),  # 이어진 부호는 쉼 하나
+    ("음, 그러니까, 내 말은, 그냥 좀 쉬자고. 응? 알겠지?", 49, 80),  # 쉼 5개에 5초를 더한다
+])
+def test_mood_adds_a_second_per_pause_to_the_length_limit(text, plain, with_mood):
+    assert voxcpm_server.max_steps(text) == plain
+    assert voxcpm_server.max_steps(text, "low") == with_mood
+
+
+class FakeTorch:
+    """난수 상태를 숫자 하나로 흉내 낸다."""
+
+    def __init__(self):
+        self.state = 123
+        self.random = self
+
+    def manual_seed(self, seed):
+        self.state = seed
+
+    @contextmanager
+    def fork_rng(self):
+        saved = self.state
+        try:
+            yield
+        finally:
+            self.state = saved
+
+
+def noise(torch):
+    while True:
+        torch.state += 1
+        yield torch.state
+
+
+@pytest.mark.parametrize("end", ["exhaust", "close", "error"])
+def test_fixed_seed_is_undone_afterwards(end):
+    torch = FakeTorch()
+
+    def chunks():
+        source = noise(torch)
+        yield next(source)
+        yield next(source)
+        if end == "error":
+            raise RuntimeError("합성 실패")
+
+    seeded = voxcpm_server.with_mood_seed(torch, chunks())
+    assert [next(seeded), next(seeded)] == [9, 10]  # 씨앗값 8 다음의 난수
+    if end == "close":
+        seeded.close()
+    elif end == "error":
+        with pytest.raises(RuntimeError):
+            next(seeded)
+    else:
+        assert list(seeded) == []
+    assert torch.state == 123
+
+
+def test_decimal_point_is_not_a_pause():
+    assert voxcpm_server._pause_marks("키가 3.5센티 컸어. 좋아") == [(8, voxcpm_server.END_PAUSE)]
+
+
+def test_extra_length_for_pauses_is_limited():
+    extra = (voxcpm_server.max_steps("가," * 100, "low") - voxcpm_server.max_steps("가," * 100)) * voxcpm_server.SECONDS_PER_STEP
+    assert extra == pytest.approx(8, abs=0.2)

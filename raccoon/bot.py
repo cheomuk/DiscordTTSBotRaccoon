@@ -12,10 +12,11 @@ from discord import app_commands
 
 from .config import Config
 from .engine import Engine, EngineError, EngineSettings, EngineTimeout, EngineUnavailable
+from .mood import MoodMemory
 from .player import Item, Player, PlayerHooks, play_audio
 from .settings import Settings
-from .text import clean_text, join_digits
-from .voices import Voice
+from .text import clean_text, drop_laughs, join_digits
+from .voices import Voice, with_mood
 from .voxcpm import PcmStream, VoxCPM
 
 log = logging.getLogger(__name__)
@@ -28,6 +29,7 @@ class Session:
     channel_id: int  # 읽기 채널
     player: Player | None = None
     notices: dict[str, str] = field(default_factory=dict)  # 엔진별 마지막 오류 안내 (반복 방지)
+    moods: MoodMemory = field(default_factory=MoodMemory)  # 세션과 함께 지워진다
 
 
 def should_read(message, channel_id: int, voice_channel) -> bool:
@@ -63,6 +65,12 @@ def error_notice(error: Exception) -> str:
 def _is_in(member, voice_channel) -> bool:
     state = getattr(member, "voice", None)
     return bool(voice_channel and state and state.channel and state.channel.id == voice_channel.id)
+
+
+def read_text(content: str, names: dict[int, str], voice: Voice | None) -> str:
+    """읽을 글. 분위기 목소리는 웃음·울음 글자를 읽지 않는다(그것뿐이면 그대로 읽는다)."""
+    muted = clean_text(drop_laughs(content), names) if voice and voice.mood else ""
+    return muted or clean_text(content, names)
 
 
 def _ffmpeg_source(audio: bytes) -> discord.AudioSource:
@@ -131,8 +139,10 @@ class RaccoonBot(discord.Client):
             return
         if not should_read(message, session.channel_id, voice_client.channel):
             return
-        text = clean_text(message.content, _mention_names(guild, message.content, message.mentions))
+        mood, content = session.moods.judge(message.content, (message.channel.id, message.author.id))
         voice = self.voice_for(guild.id, message.author.id)
+        voice = voice and with_mood(voice, mood)
+        text = read_text(content, _mention_names(guild, content, message.mentions), voice)
         if text and voice and not session.player.put(Item(text, voice)):
             log.warning("대기열이 가득 차 메시지를 건너뜁니다 (서버 %s)", guild.id)
 
@@ -327,8 +337,10 @@ def _register_commands(bot: RaccoonBot) -> None:
         session = await current_session(interaction)
         if session is None:
             return
-        text = clean_text(sentence, _mention_names(interaction.guild, sentence))
+        mood, content = session.moods.judge(sentence, (interaction.channel_id, interaction.user.id))
         chosen = bot.voice_for(interaction.guild_id, interaction.user.id)
+        chosen = chosen and with_mood(chosen, mood)
+        text = read_text(content, _mention_names(interaction.guild, content), chosen)
         if chosen is None:
             await reply(interaction, "아직 사용할 수 있는 목소리가 없어요.")
         elif not text:
