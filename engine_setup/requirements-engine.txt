@@ -1,0 +1,47 @@
+# GPT-SoVITS (6d51ffc) 를 윈도우에서 컴파일러 없이 설치하기 위한 목록.
+# 원본 requirements.txt 와 다른 점:
+#  - opencc: 소스 빌드 강제(--no-binary) 해제, 윈도우 휠 사용
+#  - pyopenjtalk -> pyopenjtalk-prebuilt (일본어용)
+#  - jieba_fast, eunjeon -> engine_setup/shims 의 연결 모듈로 대체
+numpy<2.0
+scipy
+tensorboard
+librosa==0.10.2
+numba
+pytorch-lightning>=2.4
+gradio<5
+ffmpeg-python
+onnxruntime
+tqdm
+funasr>=1.3.7
+cn2an
+pypinyin
+pyopenjtalk-prebuilt
+g2p_en
+modelscope
+sentencepiece
+transformers>=4.51,<5
+peft<0.18.0
+chardet
+PyYAML
+psutil
+jieba
+split-lang
+fast_langdetect>=0.3.1
+wordsegment
+rotary_embedding_torch
+ToJyutping
+g2pk2
+jamo
+ko_pron
+opencc
+python-mecab-ko
+fastapi[standard]>=0.115.2
+x_transformers
+torchmetrics<=1.5
+pydantic<=2.10.6
+ctranslate2>=4.0,<5
+av>=11
+faster-whisper
+soundfile
+resampy

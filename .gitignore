@@ -169,3 +169,11 @@ uroman/
 models/
 shutdown.py
 hifi_gan/
+
+# TTS 재시작 (2026-12)
+engine/
+.omc/
+voices/*
+!voices/README.md
+!voices/example.voice.json
+datasets/
