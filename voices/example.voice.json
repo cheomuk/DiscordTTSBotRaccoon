@@ -1,0 +1,12 @@
+{
+  "id": "example",
+  "engine": "voxcpm",
+  "name": "예시 목소리",
+  "description": "",
+  "language": "ko",
+  "ref_audio": "ref.wav",
+  "consent": {
+    "type": "self",
+    "note": "본인 목소리를 직접 녹음함"
+  }
+}
