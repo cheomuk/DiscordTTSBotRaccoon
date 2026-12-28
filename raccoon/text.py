@@ -16,6 +16,8 @@ _LINE_PREFIX = re.compile(r"^\s*(?:>{1,3}|#{1,3}|-#)\s+", re.MULTILINE)
 _MARKDOWN = re.compile(r"(?:[*`|_]|~~)+")  # "3~5시" 의 물결표는 남긴다
 _REPEAT = re.compile(r"([^\d\s])\1{3,}")
 _JAMO = re.compile(r"[ㄱ-ㅎㅏ-ㅣ]+")
+# 세 자리마다 쉼표를 찍은 숫자. "1,2,3" 이나 "3, 4" 는 해당하지 않는다
+_GROUPED_NUMBER = re.compile(r"(?<!\d)(?<!\d,)\d{1,3}(?:,\d{3})+(?!\d|,\d)")
 
 # 엔진은 홀로 쓰인 자모를 엉뚱한 소리로 읽으므로 읽을 수 있는 말로 바꾼다
 _JAMO_WORDS = {
@@ -32,6 +34,11 @@ def _read_jamo(match: re.Match[str]) -> str:
     # "ㅇㅇㅇ" 처럼 늘여 쓴 말도 두 글자로 줄여 찾는다
     word = _JAMO_WORDS.get(jamo) or (_JAMO_WORDS.get(jamo[0] * 2) if len(set(jamo)) == 1 and len(jamo) > 1 else None)
     return f" {word or ''.join(_JAMO_SOUNDS.get(char, '') for char in jamo)} "
+
+
+def join_digits(text: str) -> str:
+    """GPT-SoVITS 는 숫자 안의 쉼표를 끊어 읽으므로 붙여서 보낸다."""
+    return _GROUPED_NUMBER.sub(lambda match: match[0].replace(",", ""), text)
 
 
 def clean_text(raw: str, names: Mapping[int, str] | None = None, max_length: int = MAX_LENGTH) -> str:

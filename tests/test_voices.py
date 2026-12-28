@@ -10,7 +10,7 @@ def write_voice(root, voice_id="raccoon", **changes):
     folder.mkdir(parents=True)
     (folder / "ref.wav").write_bytes(b"ref")
     data = {
-        "id": voice_id, "name": "라쿤", "description": "설명", "language": "ko",
+        "id": voice_id, "engine": "gpt-sovits", "name": "라쿤", "description": "설명", "language": "ko",
         "gpt_weights": None, "sovits_weights": None, "ref_audio": "ref.wav", "ref_text": "대사",
         "speed": 1.0, "consent": {"type": "self", "note": "본인 녹음"},
     }
@@ -74,3 +74,36 @@ def test_shipped_example_is_valid(tmp_path):
     (folder / "ref.wav").write_bytes(b"ref")
     (folder / "voice.json").write_bytes((ROOT / "voices" / "example.voice.json").read_bytes())
     assert "example" in load_voices(tmp_path)
+
+
+def write_voxcpm_voice(root, voice_id="v", **changes):
+    """engine 을 적지 않은 기본(VoxCPM2) 목소리. 참조 녹음만 있으면 된다."""
+    base = {"engine": "삭제", "gpt_weights": "삭제", "sovits_weights": "삭제", "ref_text": "삭제", "speed": "삭제"}
+    return write_voice(root, voice_id, **(base | changes))
+
+
+def test_default_engine_needs_only_the_recording(tmp_path):
+    write_voxcpm_voice(tmp_path, "plain")
+    write_voxcpm_voice(tmp_path, "full", engine="voxcpm", ref_text="대사", speed=1, gpt_weights=None)
+    write_voice(tmp_path, "gpt")
+    voices = load_voices(tmp_path)
+    assert {key: voice.engine for key, voice in voices.items()} == {
+        "full": "voxcpm", "gpt": "gpt-sovits", "plain": "voxcpm",
+    }
+    assert voices["plain"].ref_text == ""
+
+
+@pytest.mark.parametrize("changes", [
+    {"gpt_weights": "ref.wav"},
+    {"sovits_weights": "ref.wav"},
+    {"speed": 1.2},
+    {"ref_text": 1},
+    {"engine": "other"},
+    {"engine": None},
+    {"engine": "gpt-sovits"},  # GPT-SoVITS 는 ref_text 가 필요하다
+])
+def test_fields_the_engine_cannot_use_are_rejected(tmp_path, changes, caplog):
+    write_voxcpm_voice(tmp_path, "bad", **changes)
+    write_voxcpm_voice(tmp_path, "good")
+    assert list(load_voices(tmp_path)) == ["good"]
+    assert "bad" in caplog.text

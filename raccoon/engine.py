@@ -17,9 +17,17 @@ log = logging.getLogger(__name__)
 class EngineError(Exception):
     """엔진이 요청을 처리하지 못함."""
 
+    def __init__(self, message: str, engine_name: str = "GPT-SoVITS"):
+        super().__init__(message)
+        self.engine_name = engine_name  # 안내에 쓸 엔진 이름
+
 
 class EngineUnavailable(EngineError):
     """엔진에 연결할 수 없거나 응답이 없음."""
+
+
+class EngineTimeout(EngineError):
+    """연결은 됐지만 응답이 너무 늦음."""
 
 
 @dataclass(frozen=True)

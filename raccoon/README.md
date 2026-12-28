@@ -1,7 +1,14 @@
 # 라쿤 TTS 봇
 
 디스코드 채팅을 캐릭터 목소리로 읽어 주는 봇입니다.
-음성 합성은 따로 실행하는 GPT-SoVITS `api_v2.py` 서버가 맡고, 봇은 HTTP 로만 통신합니다.
+음성 합성은 따로 실행하는 서버가 맡고, 봇은 HTTP 로만 통신합니다. 목소리마다 `voice.json` 의 `engine` 으로 고릅니다.
+
+| engine | 서버 | 주소 설정 | 재생 |
+| --- | --- | --- | --- |
+| `voxcpm` (기본) | `tools/voxcpm_server.py` | `TTS_VOXCPM_URL` | 만드는 대로 바로 재생 |
+| `gpt-sovits` | GPT-SoVITS `api_v2.py` (`tools/run_engine.py`) | `TTS_ENGINE_URL` | 다 만든 뒤 재생 |
+
+설치와 서버 실행 방법은 저장소 루트의 `README.md` 를 보세요.
 
 ## 준비
 

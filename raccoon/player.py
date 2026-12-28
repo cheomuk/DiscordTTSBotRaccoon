@@ -5,6 +5,8 @@ import logging
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 
+import discord
+
 from .voices import Voice
 
 log = logging.getLogger(__name__)
@@ -20,9 +22,10 @@ class Item:
 
 @dataclass(frozen=True)
 class PlayerHooks:
-    synthesize: Callable[[Item], Awaitable[bytes]]
-    play: Callable[[bytes], Coroutine[None, None, None]]
+    synthesize: Callable[[Item], Awaitable["bytes | discord.AudioSource"]]
+    play: Callable[["bytes | discord.AudioSource"], Coroutine[None, None, None]]
     report: Callable[[Exception | None], Awaitable[None]]  # 성공하면 None
+    cancellable: Callable[[Item], bool] = lambda item: False  # 건너뛸 때 합성 요청도 끊을지
 
 
 class Player:
@@ -33,6 +36,7 @@ class Player:
         self._queue: asyncio.Queue[Item] = asyncio.Queue(maxsize=limit)
         self._busy = False
         self._skipped = False
+        self._synthesis: asyncio.Future | None = None  # 건너뛸 때 끊을 수 있는 합성
         self._playback: asyncio.Task | None = None
         self._worker = asyncio.create_task(self._run())
 
@@ -48,8 +52,10 @@ class Player:
         """읽는 중인 문장이 없으면 False."""
         if not self._busy:
             return False
-        # 합성 요청은 취소하지 않고 결과만 버린다. 취소해도 엔진은 계속 일한다.
+        # 취소해도 엔진이 계속 일하는 합성(GPT-SoVITS)은 요청을 두고 결과만 버린다.
         self._skipped = True
+        if self._synthesis is not None:
+            self._synthesis.cancel()
         if self._playback is not None:
             self._playback.cancel()
         return True
@@ -70,8 +76,14 @@ class Player:
                 self._busy = False
 
     async def _speak(self, item: Item) -> None:
+        synthesis = asyncio.ensure_future(self._hooks.synthesize(item))
+        if self._hooks.cancellable(item):
+            self._synthesis = synthesis
         try:
-            audio = await self._hooks.synthesize(item)
+            await asyncio.wait([synthesis])
+            if synthesis.cancelled():
+                return  # 합성 중에 건너뜀
+            audio = synthesis.result()
             if not self._skipped:
                 self._playback = asyncio.create_task(self._hooks.play(audio))
                 await asyncio.wait([self._playback])
@@ -84,12 +96,21 @@ class Player:
         else:
             await self._hooks.report(None)
         finally:
+            self._synthesis = None
             if self._playback is not None:
                 self._playback.cancel()  # 끝난 작업에는 영향 없음
                 self._playback = None
+            # 재생했든 건너뛰었든 실패했든, 받는 중인 소리는 여기서 닫는다
+            if not synthesis.done():  # 끝난 합성은 기다리지 않는다. 기다리는 사이 취소되면 정리를 건너뛴다
+                synthesis.cancel()
+                await asyncio.wait([synthesis])
+            if not synthesis.cancelled() and synthesis.exception() is None:
+                audio = synthesis.result()
+                if isinstance(audio, discord.AudioSource):
+                    audio.cleanup()
 
 
-async def play_audio(voice_client, audio: bytes, make_source: Callable) -> None:
+async def play_audio(voice_client, audio: "bytes | discord.AudioSource", make_source: Callable) -> None:
     """재생이 끝날 때까지 기다린다. 취소되면 재생을 멈춘다."""
     loop = asyncio.get_running_loop()
     done: asyncio.Future = loop.create_future()

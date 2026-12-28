@@ -1,6 +1,6 @@
 import pytest
 
-from raccoon.text import clean_text
+from raccoon.text import clean_text, join_digits
 
 
 @pytest.mark.parametrize(("raw", "expected"), [
@@ -39,3 +39,17 @@ def test_max_length():
 @pytest.mark.parametrize("raw", ["", "   ", "!!! ???", "😀😀", "||비밀||", "```x```", "<@99>", "ㅁㄴㅇㄹ"])
 def test_nothing_to_read(raw):
     assert clean_text(raw) == ""
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ("15,000원", "15000원"),
+    ("1,234,567", "1234567"),
+    ("15,000, 그리고", "15000, 그리고"),
+    ("1,234.5", "1234.5"),
+    ("1,2,3", "1,2,3"),
+    ("3, 4", "3, 4"),
+    ("1234,567", "1234,567"),
+    ("1,0000", "1,0000"),
+])
+def test_join_digits(raw, expected):
+    assert join_digits(raw) == expected

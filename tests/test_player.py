@@ -1,5 +1,6 @@
 import asyncio
 
+import discord
 import pytest
 
 from raccoon.player import Item, Player, PlayerHooks, play_audio
@@ -150,3 +151,44 @@ async def test_play_audio_cancel_stops():
     with pytest.raises(asyncio.CancelledError):
         await task
     assert voice_client.stopped
+
+
+class Closable(discord.AudioSource):
+    closed = False
+
+    def read(self):
+        return b""
+
+    def cleanup(self):
+        self.closed = True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delay", range(14))
+async def test_cancel_at_any_tick_after_synthesis_closes_audio(delay):
+    """합성이 끝난 뒤 어느 순간에 종료돼도 받는 중인 소리를 닫는다."""
+    audio = Closable()
+
+    async def synthesize(item):
+        loop = asyncio.get_running_loop()
+
+        def hop(left):
+            if left:
+                loop.call_soon(hop, left - 1)
+            else:
+                player._worker.cancel()
+
+        loop.call_soon(hop, delay)
+        return audio
+
+    async def play(audio):
+        pass
+
+    async def report(error):
+        pass
+
+    player = Player(PlayerHooks(synthesize, play, report))
+    player.put(Item("1", None))
+    await settle()
+    await player.close()
+    assert audio.closed

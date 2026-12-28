@@ -11,6 +11,7 @@ log = logging.getLogger(__name__)
 
 VOICE_ID = re.compile(r"[a-z0-9_-]{1,100}")
 CONSENT_TYPES = ("self", "granted", "licensed")
+ENGINES = ("voxcpm", "gpt-sovits")
 
 
 @dataclass(frozen=True)
@@ -20,10 +21,11 @@ class Voice:
     description: str
     language: str
     ref_audio: str  # 절대 경로
-    ref_text: str
+    ref_text: str  # voxcpm 은 선택 (있으면 짧은 말이 더 정확)
     speed: float = 1.0
     gpt_weights: str | None = None  # None 이면 기본 모델
     sovits_weights: str | None = None
+    engine: str = "voxcpm"
 
 
 def load_voices(voices_dir: Path) -> dict[str, Voice]:
@@ -61,16 +63,32 @@ def _load_voice(folder: Path) -> Voice:
     if not isinstance(description, str):
         raise ValueError("description 은 문자열이어야 합니다")
 
+    engine = data.get("engine", "voxcpm")
+    if engine not in ENGINES:
+        raise ValueError(f"engine 은 {', '.join(ENGINES)} 중 하나여야 합니다")
+    ref_text = data.get("ref_text", "")
+    if engine == "gpt-sovits":
+        ref_text = _text(data, "ref_text")
+    else:
+        unused = [key for key in ("gpt_weights", "sovits_weights") if data.get(key) is not None]
+        if speed != 1.0:
+            unused.append("speed")
+        if unused:
+            raise ValueError(f"voxcpm 에서는 쓸 수 없는 값입니다: {', '.join(unused)} (GPT-SoVITS 는 engine 을 적어 주세요)")
+        if not isinstance(ref_text, str):
+            raise ValueError("ref_text 는 문자열이어야 합니다")
+
     return Voice(
         id=voice_id,
         name=_text(data, "name"),
         description=description.strip(),
         language=_text(data, "language").lower(),
         ref_audio=_file(folder, data, "ref_audio"),
-        ref_text=_text(data, "ref_text"),
+        ref_text=ref_text.strip(),
         speed=float(speed),
         gpt_weights=None if data.get("gpt_weights") is None else _file(folder, data, "gpt_weights"),
         sovits_weights=None if data.get("sovits_weights") is None else _file(folder, data, "sovits_weights"),
+        engine=engine,
     )
 
 

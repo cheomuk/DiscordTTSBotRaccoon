@@ -1,13 +1,10 @@
 {
   "id": "example",
+  "engine": "voxcpm",
   "name": "예시 목소리",
-  "description": "이 파일을 voices/example/voice.json 으로 복사해 고쳐 쓰세요",
+  "description": "",
   "language": "ko",
-  "gpt_weights": null,
-  "sovits_weights": null,
   "ref_audio": "ref.wav",
-  "ref_text": "참조 음성에서 실제로 말한 대사를 그대로 적어 주세요.",
-  "speed": 1.0,
   "consent": {
     "type": "self",
     "note": "본인 목소리를 직접 녹음함"

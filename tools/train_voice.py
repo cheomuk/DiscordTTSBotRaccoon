@@ -213,7 +213,7 @@ def main() -> None:
     ref_file = f"ref_{hashlib.sha256(ref_source.read_bytes()).hexdigest()[:8]}.wav"
     shutil.copy2(ref_source, paths.voice / ref_file)
     voice = {
-        "id": args.voice_id, "name": args.name, "description": args.description, "language": "ko",
+        "id": args.voice_id, "engine": "gpt-sovits", "name": args.name, "description": args.description, "language": "ko",
         "gpt_weights": "gpt.ckpt", "sovits_weights": "sovits.pth", "ref_audio": ref_file, "ref_text": ref_text,
         "speed": 1.0, "consent": {"type": args.consent_type, "note": args.consent_note.strip()},
     }

@@ -120,7 +120,7 @@ async def test_command_bodies_and_message_reading(tmp_path, monkeypatch):
     async def send_notice(content):
         notices.append(content)
 
-    voices = {key: Voice(key, f"이름{key}", "", "ko", "ref", "대사") for key in ("a", "b")}
+    voices = {key: Voice(key, f"이름{key}", "", "ko", "ref", "대사", engine="gpt-sovits") for key in ("a", "b")}
     bot = RaccoonBot(Config(token="x", settings_path=tmp_path / "s.json"), voices)
     monkeypatch.setattr(bot.engine, "synthesize", synthesize)
     monkeypatch.setattr(bot, "get_partial_messageable", lambda channel_id: NS(send=send_notice))

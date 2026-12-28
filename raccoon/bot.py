@@ -5,17 +5,18 @@ import io
 import logging
 import re
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import discord
 from discord import app_commands
 
 from .config import Config
-from .engine import Engine, EngineError, EngineSettings, EngineUnavailable
+from .engine import Engine, EngineError, EngineSettings, EngineTimeout, EngineUnavailable
 from .player import Item, Player, PlayerHooks, play_audio
 from .settings import Settings
-from .text import clean_text
+from .text import clean_text, join_digits
 from .voices import Voice
+from .voxcpm import PcmStream, VoxCPM
 
 log = logging.getLogger(__name__)
 
@@ -26,7 +27,7 @@ KICK_CHECK_DELAY = 5.0  # 초. discord.py 의 자체 재접속과 강제 퇴장�
 class Session:
     channel_id: int  # 읽기 채널
     player: Player | None = None
-    notice: str | None = None  # 마지막으로 보낸 오류 안내 (반복 방지)
+    notices: dict[str, str] = field(default_factory=dict)  # 엔진별 마지막 오류 안내 (반복 방지)
 
 
 def should_read(message, channel_id: int, voice_channel) -> bool:
@@ -51,7 +52,9 @@ def is_alone(voice_channel, guild, self_id: int) -> bool:
 
 def error_notice(error: Exception) -> str:
     if isinstance(error, EngineUnavailable):
-        return "음성 합성 엔진에 연결할 수 없습니다. 엔진(api_v2.py)이 켜져 있는지 확인해 주세요."
+        return f"이 목소리의 음성 합성 엔진({error.engine_name})에 연결할 수 없습니다. 그 엔진을 켜 주세요."
+    if isinstance(error, EngineTimeout):
+        return f"음성 합성 엔진({error.engine_name})의 응답이 너무 늦어 읽지 못했습니다. GPU 를 쓰는 다른 프로그램이 있는지 확인해 주세요."
     if isinstance(error, EngineError):
         return "음성 합성에 실패했습니다. 자세한 내용은 봇과 엔진의 로그를 확인해 주세요."
     return "음성을 재생하지 못했습니다. 자세한 내용은 봇 로그를 확인해 주세요."
@@ -85,6 +88,7 @@ class RaccoonBot(discord.Client):
         self.voices = voices
         self.settings = Settings(config.settings_path)
         self.engine = Engine(EngineSettings(config.engine_url, config.base_gpt, config.base_sovits))
+        self.voxcpm = VoxCPM(config.voxcpm_url)
         self.sessions: dict[int, Session] = {}
         self._guild_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.tree = app_commands.CommandTree(self)
@@ -109,6 +113,7 @@ class RaccoonBot(discord.Client):
             await self.end_session(guild_id)
         await super().close()
         await self.engine.close()
+        await self.voxcpm.close()
 
     def voice_for(self, guild_id: int, user_id: int) -> Voice | None:
         """고른 목소리, 기본 목소리, 첫 번째 목소리 순으로 찾는다."""
@@ -181,25 +186,40 @@ class RaccoonBot(discord.Client):
             await guild.voice_client.disconnect(force=True)
 
     def _new_player(self, guild: discord.Guild, session: Session) -> Player:
-        async def synthesize(item: Item) -> bytes:
-            return await self.engine.synthesize(item.text, item.voice)
+        engine = ""  # 지금 읽는 문장의 엔진. 대기열은 한 문장씩 처리한다
 
-        async def play(audio: bytes) -> None:
+        async def synthesize(item: Item) -> bytes | PcmStream:
+            nonlocal engine
+            engine = item.voice.engine
+            if item.voice.engine == "voxcpm":
+                return await self.voxcpm.synthesize(item.text, item.voice)
+            return await self.engine.synthesize(join_digits(item.text), item.voice)
+
+        async def play(audio: bytes | PcmStream) -> None:
             voice_client = guild.voice_client
-            if voice_client and voice_client.is_connected():
+            if not (voice_client and voice_client.is_connected()):
+                return
+            if not isinstance(audio, PcmStream):
                 await play_audio(voice_client, audio, _ffmpeg_source)
+                return
+            await play_audio(voice_client, audio, lambda stream: stream)
+            if audio.error:  # 받은 데까지 재생한 뒤 알린다
+                raise audio.error
 
         async def report(error: Exception | None) -> None:
             notice = None if error is None else error_notice(error)
-            if notice and notice != session.notice:
+            if notice and notice != session.notices.get(engine):
                 try:
                     await self.get_partial_messageable(session.channel_id).send(notice)
                 except discord.HTTPException:
                     log.warning("읽기 채널에 안내를 보내지 못했습니다 (서버 %s)", guild.id)
                     return
-            session.notice = notice
+            if notice:
+                session.notices[engine] = notice
+            else:
+                session.notices.pop(engine, None)  # 다른 엔진의 안내 기록은 남긴다
 
-        return Player(PlayerHooks(synthesize, play, report))
+        return Player(PlayerHooks(synthesize, play, report, lambda item: item.voice.engine == "voxcpm"))
 
 
 def _register_commands(bot: RaccoonBot) -> None:
