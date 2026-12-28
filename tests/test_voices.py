@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from raccoon.voices import load_voices
+from raccoon.voices import load_voices, with_mood
 
 
 def write_voice(root, voice_id="raccoon", **changes):
@@ -107,3 +107,68 @@ def test_fields_the_engine_cannot_use_are_rejected(tmp_path, changes, caplog):
     write_voxcpm_voice(tmp_path, "good")
     assert list(load_voices(tmp_path)) == ["good"]
     assert "bad" in caplog.text
+
+
+def write_mood_voice(root, voice_id="v", names=("bright", "normal", "low"), **changes):
+    moods = {name: {"ref_audio": f"{name}.wav", "ref_text": f" {name} 대사 "} for name in names}
+    folder = write_voxcpm_voice(root, voice_id, **({"moods": moods, "ref_text": "기본"} | changes))
+    for name in names:
+        (folder / f"{name}.wav").write_bytes(b"ref")
+    return folder
+
+
+def test_moods_select_their_own_recording(tmp_path):
+    folder = write_mood_voice(tmp_path)
+    voice = load_voices(tmp_path)["v"]
+    assert voice.mood is None and set(voice.moods) == {"bright", "normal", "low"}
+    low = with_mood(voice, "low")
+    assert (low.ref_audio, low.ref_text, low.mood) == (str((folder / "low.wav").resolve()), "low 대사", "low")
+    assert hash(voice) is not None
+
+
+def test_missing_mood_falls_back_to_normal(tmp_path):
+    write_mood_voice(tmp_path, names=("normal",))
+    chosen = with_mood(load_voices(tmp_path)["v"], "low")
+    assert (chosen.ref_text, chosen.mood) == ("normal 대사", "normal")
+
+
+@pytest.mark.parametrize("names", [(), ("bright",)])
+def test_without_normal_the_top_recording_is_used(tmp_path, names):
+    write_mood_voice(tmp_path, names=names)
+    voice = load_voices(tmp_path)["v"]
+    assert with_mood(voice, "low") == voice and with_mood(voice, "normal") == voice
+
+
+GOOD_MOOD = {"ref_audio": "ref.wav", "ref_text": "대사"}
+
+
+@pytest.mark.parametrize("moods", [
+    [], "bright",
+    {"angry": GOOD_MOOD},
+    {"low": "ref.wav"},
+    {"low": {"ref_audio": "ref.wav"}},
+    {"low": {"ref_audio": "ref.wav", "ref_text": " "}},
+    {"low": {"ref_text": "대사"}},
+    {"low": {"ref_audio": "missing.wav", "ref_text": "대사"}},
+    {"low": {"ref_audio": "../outside.wav", "ref_text": "대사"}},
+])
+def test_bad_moods_are_rejected(tmp_path, moods, caplog):
+    (tmp_path / "outside.wav").write_bytes(b"x")
+    write_voxcpm_voice(tmp_path, "bad", moods=moods)
+    write_voxcpm_voice(tmp_path, "good")
+    assert list(load_voices(tmp_path)) == ["good"]
+    assert "bad" in caplog.text
+
+
+def test_gpt_sovits_cannot_use_moods(tmp_path, caplog):
+    write_voice(tmp_path, "bad", moods={"low": GOOD_MOOD})
+    assert load_voices(tmp_path) == {}
+    assert "moods" in caplog.text
+
+
+@pytest.mark.parametrize("ref_text", ["...", "()", "[ ] <>", "「」!", "가" * 501])
+def test_mood_text_the_server_would_refuse_is_rejected(tmp_path, ref_text, caplog):
+    write_voxcpm_voice(tmp_path, "bad", moods={"low": {"ref_audio": "ref.wav", "ref_text": ref_text}})
+    write_voxcpm_voice(tmp_path, "good", moods={"low": {"ref_audio": "ref.wav", "ref_text": "(웃음) " + "가" * 495}})
+    assert list(load_voices(tmp_path)) == ["good"]
+    assert "moods.low" in caplog.text

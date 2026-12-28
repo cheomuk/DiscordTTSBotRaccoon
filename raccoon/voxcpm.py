@@ -27,6 +27,7 @@ class StreamTiming:
     """모두 초 단위."""
 
     start: float = 0.5  # 이만큼 모이면 재생을 시작한다 (최소)
+    mood_start: float = 0.8  # 분위기 목소리의 최소. 서버가 긴 쉼을 잘라 내는 동안 새 소리가 없어 0.5초로는 끊긴다
     start_per_char: float = 0.012  # 긴 글은 글자 수에 비례해 더 모은다
     seconds_per_char: float = 0.12  # 전체 소리 길이 예상
     margin: float = 1.2  # 받는 속도로 계산한 필요한 양에 더하는 여유
@@ -136,12 +137,14 @@ class VoxCPM:
         body = {"text": text, "ref_audio": voice.ref_audio}
         if voice.ref_text:
             body["ref_text"] = voice.ref_text
+        if voice.mood:
+            body["mood"] = voice.mood
         stream.task = asyncio.create_task(self._receive(stream, body))
         self._tasks.add(stream.task)
         stream.task.add_done_callback(self._tasks.discard)
         # 시작도 못 하고 취소된 작업은 finish 를 부르지 못한다
         stream.task.add_done_callback(lambda task: stream.ended or stream.finish(None, False))
-        start = max(timing.start, timing.start_per_char * len(text))
+        start = max(timing.mood_start if voice.mood else timing.start, timing.start_per_char * len(text))
         try:
             await stream.wait_until(lambda: stream.buffered > 0)
             with suppress(TimeoutError):

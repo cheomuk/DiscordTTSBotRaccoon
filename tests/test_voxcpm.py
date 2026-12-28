@@ -664,3 +664,26 @@ def test_digit_heavy_text_breaks_up_at_most_once():
     started, gaps, _ = play_virtually(40, 1.1, chunks=63, text=DIGITS)
     print(f"숫자 속도 1.1: 시작 {started:.2f}초, 끊김 {gaps}번")
     assert gaps <= 1  # 두 번 세기 전에는 3번. 마지막 1번은 남는다(0번은 아직 아님)
+
+
+@pytest.mark.asyncio
+async def test_mood_is_sent_with_its_recording(server):
+    server.endless = False
+    client = VoxCPM(server.url, FAST)
+    await client.synthesize("응", Voice("v", "브이", "", "ko", "low.wav", "낮은 말", mood="low"))
+    assert server.bodies == [{"text": "응", "ref_audio": "low.wav", "ref_text": "낮은 말", "mood": "low"}]
+    await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mood", "length", "frames"), [(None, 2, 25), ("low", 2, 40), ("low", 100, 60)])
+async def test_mood_voice_buffers_longer_before_starting(server, mood, length, frames):
+    server.delay = 0.02
+    client = VoxCPM(server.url, StreamTiming())
+    stream = await client.synthesize("가" * length, Voice("v", "브이", "", "ko", VOICE.ref_audio, "대사", mood=mood))
+    count = 0
+    while stream.read() != SILENCE:
+        count += 1
+    assert frames <= count < frames + 16
+    stream.cleanup()
+    await client.close()

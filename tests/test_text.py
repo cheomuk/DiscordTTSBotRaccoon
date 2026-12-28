@@ -1,6 +1,6 @@
 import pytest
 
-from raccoon.text import clean_text, join_digits
+from raccoon.text import clean_text, drop_laughs, join_digits
 
 
 @pytest.mark.parametrize(("raw", "expected"), [
@@ -53,3 +53,32 @@ def test_nothing_to_read(raw):
 ])
 def test_join_digits(raw, expected):
     assert join_digits(raw) == expected
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ("망했어 ㅠㅠ 어떡해", "망했어, 어떡해"), ("진짜ㅋㅋㅋ웃겨", "진짜, 웃겨"), ("망했어 ㅠㅠ ㅋㅋ 어떡해", "망했어, 어떡해"),
+    ("ㅋㅋㅋ 뭐야", "뭐야"), ("뭐야 ㅎㅎ", "뭐야"), ("좋아ㅋㅋ!", "좋아!"), ("그래. ㅠㅠ 가자", "그래. 가자"),
+    ("**망함** ㅠㅠ 어떡해", "망함 어떡해"),
+    ("ㅇㅋ ㅊㅋ ㅎㅇ ㅎㄷㄷ ㅈㅅ", "오케이 축하 하이 후덜덜 죄송"), ("ㅇㅋㅋㅋ", "오케이크크"),
+    ("`ㅋㅋ` 봐", "ㅋㅋ 봐"), ("[ㅋㅋ 영상](https://a.com) 봐", "ㅋㅋ 영상 봐"),
+])
+def test_drop_laughs(raw, expected):
+    result = drop_laughs(raw)
+    if "`" in raw or "](" in raw:
+        assert result == raw  # 코드와 링크 안은 건드리지 않는다
+    elif "ㅇㅋ" in raw:
+        assert result == raw  # 줄임말은 남긴다
+    else:
+        assert clean_text(result) == expected
+
+
+def test_drop_laughs_keeps_code_blocks():
+    raw = "```\nㅋㅋ\n``` https://a.com/x"
+    assert drop_laughs(raw) == raw
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ("안녕ㅋㅋ\n# 제목", "안녕\n# 제목"), ("뭐야\nㅠㅠ\n가자", "뭐야\n가자"), ("ㅇㅋ ㅋㅋ 고마워", "ㅇㅋ 고마워"),
+])
+def test_drop_laughs_keeps_lines_and_jamo_words(raw, expected):
+    assert drop_laughs(raw) == expected

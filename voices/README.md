@@ -23,6 +23,7 @@ voices/
 | `language` | 언어 코드 (예: `ko`) |
 | `ref_audio` | 참조 녹음. voxcpm 은 10~20초, gpt-sovits 는 3~10초 |
 | `ref_text` | 참조 녹음의 대사. gpt-sovits 는 필수. voxcpm 은 선택이지만 적으면 짧은 말이 더 정확해집니다. |
+| `moods` | voxcpm 전용, 선택. 분위기별 참조 녹음 (아래) |
 | `gpt_weights`, `sovits_weights` | gpt-sovits 전용 가중치 파일. 없거나 `null` 이면 기본 모델을 씁니다. |
 | `speed` | gpt-sovits 말하기 속도 (1.0 이 기본) |
 | `consent` | 목소리 사용 근거. `type` 은 `self`(본인), `granted`(허락받음), `licensed`(이용허락) 중 하나, `note` 에는 근거를 적습니다. |
@@ -36,3 +37,18 @@ gpt-sovits 는 참조 녹음의 내용을 바꿀 때 파일 이름도 바꿔야 
 
 파일 경로는 그 음성 폴더 기준 상대 경로만 쓸 수 있습니다.
 `consent` 가 없거나 잘못되었거나 파일이 없는 목소리는 불러오지 않으며, 이유가 로그에 남습니다.
+
+## 분위기
+
+`moods` 를 적으면 메시지의 분위기에 맞는 녹음으로 읽습니다. 이름은 `bright`(쾌활), `normal`(보통), `low`(안 좋음)이고, 녹음마다 `ref_audio` 와 `ref_text` 를 모두 적어야 합니다.
+
+```json
+"moods": {
+  "bright": {"ref_audio": "bright.wav", "ref_text": "대박, 나 드디어 해냈어!"},
+  "normal": {"ref_audio": "normal.wav", "ref_text": "오늘은 집에서 좀 쉬었어."},
+  "low": {"ref_audio": "low.wav", "ref_text": "요즘 좀 지쳤나 봐."}
+}
+```
+
+분위기 녹음으로 읽을 때는 ㅋㅋ, ㅎㅎ, ㅠㅠ 를 읽지 않고 말투만 바꿉니다(그것만 보내면 읽습니다).
+적지 않은 분위기는 `normal` 녹음을 씁니다. `normal` 도 없으면 바깥의 `ref_audio` 로 분위기 없이 읽습니다.
