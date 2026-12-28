@@ -46,9 +46,8 @@ copy .env.example .env                              # 처음 한 번, DISCORD_TO
 | `engine_setup/` | 엔진(GPT-SoVITS v2ProPlus) 설치 |
 | `voices/`, `datasets/`, `engine/` | 학습된 목소리, 학습 데이터, 엔진 (git 에 올리지 않음) |
 | `tests/` | 봇과 도구의 자동 테스트 |
-| `legacy/` | 2024년 시도 (사용하지 않음, 기록용) |
 
-### 2024년 시도 기록 (`legacy/`)
+### 2024년 시도 기록
 - facebook 의 mms-tts-kor 을 불러와 KSS 음성 데이터를 epochs 20회 정도 학습시킨 뒤 캐릭터 목소리를 fined tuning 하도록 설계했습니다.
 - epochs 10회 결과 모델은 생성됐지만 기계음 밖에 나지 않아 학습 옵션을 튜닝 중에 있습니다.
 - vocoder 로 hifi_gan 모델을 선정했으며 학습 옵션 튜닝이 끝난 후 테스트해 볼 예정입니다.

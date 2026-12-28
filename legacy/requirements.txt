@@ -1,8 +1,0 @@
-﻿transformers
-discord.py
-scipy
-torchaudio
-torch
-librosa
-soundfile
-numpy
